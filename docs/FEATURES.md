@@ -196,7 +196,7 @@ H3_LOWVRAM=group H3_TE_PROJ=NicoLab28/ClipProj-MiniMax-H3 H3_VIDEO_VAE_FP16=1 \
 | `H3_ALLOW_WEIGHT_DOWNLOAD` | `0` | transformer / transformer_ref の bf16 重み(各 ~66GB)がキャッシュに無いとき、`1` のときだけ HF から取得する(既定は取得せず、エラーで案内する) |
 | `H3_PIKA_RENOISE` | `0` | Pika H3 Flex の turbo LoRA 用 renoise サンプラー(実験) |
 | `H3_BLOCK_COMPILE` | `0` | `1` で turbo LoRA 適用後に transformer_ref の 50 ブロックを torch.compile(attention 本体は graph break)。RTX PRO 6000・1024×768 で 1 step 約 -13%、初回のみ +5〜14s |
-| `H3_LORA_FUSE` | `0` | turbo LoRA の要素ごとの演算を減らす: `1`=scale 1.0 の乗算を省く(ビット一致)/ `2`=加算を GEMM に融合。`H3_BLOCK_COMPILE` 併用時は上乗せなし。lite の級は `2` が既定(2026-12-19) |
+| `H3_LORA_FUSE` | `0` | turbo LoRA の要素ごとの演算を減らす: `1`=scale 1.0 の乗算を省く(ビット一致)/ `2`=加算を GEMM に融合。`H3_BLOCK_COMPILE` 併用時は上乗せなし。lite の級(2026-12-19)と 16gb の級(2026-12-25)は `2` が既定 |
 | `H3_VIDEO_VAE_FP16` | `0` | video VAE を fp16 化(デコードのピークを削減。16GB 以下では必須) |
 | `H3_LLM_URL` | `http://127.0.0.1:64660` | プロンプト強化に使うローカルLLM(任意機能) |
 | `H3_LLM_API_KEY` | なし | LLMサーバのAPIキー(`Authorization: Bearer` で送る)。環境変数が無ければリポジトリ直下の `config.local.env`(git管理外)の同名行を読む |
@@ -610,6 +610,15 @@ file のときは VAE デコーダの流し元もピン留めしない(fp16 の�
     もともと計算律速)が、専用メモリの最大は 7119 → 6801MiB に下がる。まとめる 1 個 = 0.2GiB の見積もりは実機と合う
     (常駐 5 + 1 個ずつ 5861MiB、常駐 0 + 4 個ずつ 5871MiB)。コマの見本は、1 個ずつと同じ絵。
   - `H3_VAE_TILE_BATCH=0` で従来どおりに戻る。
+- 2026-12-25: **16gb の級(総 VRAM 11〜20GB のカード)の既定に `H3_REF_LATENT_CACHE=1` と `H3_LORA_FUSE=2` を追加**。どちらも lite の級で先に既定に
+  したもの。lite の `H3_FF_CHUNK=4096` は入れない(この級は lean block の 8192 トークンが feed-forward の分割を含む。lite は 1024 から上げたので速くなった)。
+  - 実測(RTX PRO 5000 を `H3_VRAM_LIMIT_GB` で絞った模擬、Linux、ref2va 768x448・5 秒、同じ参照画像の 2 場面目、各 1 回):
+    16GB 相当(参照の短辺 2048)70.1 → 61.4 秒、12GB 相当(短辺 768)43.7 → 41.6 秒。内訳は、参照を VAE に通す窓が 10.5 → 2.5 秒 / 3.3 → 2.1 秒、
+    デノイズが 37.4 → 36.2 秒 / 18.7 → 17.7 秒。起動直後の場面はほとんど変わらない(16GB 相当 83.2 → 83.1 秒)。短辺が小さいほど、使い回しの得は小さい。
+  - 出力: 使い回しだけ(`H3_LORA_FUSE=0`)なら、2 場面とも mp4 の sha256 が変更前と一致。融合は丸めが変わるので、
+    同じ seed でも細部の違う動画になる(コマの見本は、人物・構図・画質は同等で、背景に椅子が増えるなどの違いがある)。
+  - VRAM: PyTorch の最大は変わらない(16GB 相当 7.26 → 7.25GB)。大きい動画も 1 回ずつ通る(16GB 相当 1344x1184・5 秒、12GB 相当 1024x960・5 秒)。
+  - 実機の 12 / 16GB のカードと Windows では未計測。`H3_REF_LATENT_CACHE=0` / `H3_LORA_FUSE=0` で従来どおり(書いても級の自動選択はそのまま)。
 - 2026-12-16: **場面ごとの準備を軽くする**(`H3_TOKENIZER_REUSE`、既定 1。lite の級は `H3_REF_LATENT_CACHE=1` を既定に)。
   きっかけは同じ実機(RTX 4060 Laptop 8GB / RAM 16GB、Windows、lite、GPU 約 35W)の計測。ref2va 768x448・5 秒の次の場面
   202.9 秒のうち、デノイズ 135.3 秒とデコード 43.0 秒は GPU の計算で、残りの 24.6 秒をログの時刻で分けると、TE の読み直しが

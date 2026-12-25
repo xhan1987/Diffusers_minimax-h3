@@ -91,6 +91,12 @@ _TURBO = {
     "H3_TURBO_LORA_FILE_BASE": "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",
 }
 _16GB = {"H3_LOWVRAM": "group", "H3_TE_PROJ": "NicoLab28/ClipProj-MiniMax-H3", "H3_VIDEO_VAE_FP16": "1", **_TURBO}
+# 16gb 級だけに足す高速化(2026-12-25)。lite で先に既定にした 3 つのうち、この級でも効く 2 つ:
+#   H3_REF_LATENT_CACHE=1: 参照画像の VAE エンコードの結果を使い回す(同じ画像の 2 場面目から。出力はビット一致)
+#   H3_LORA_FUSE=2: turbo LoRA の加算を GEMM に融合(一時メモリは増えない。丸めが変わるので、同じ seed でも細部は変わる)
+# lite の H3_FF_CHUNK=4096 は足さない: この級は lean block(auto = 8192 トークン)が feed-forward の分割を含むので、
+# 4096 にすると細かく刻むだけになる。lite は lean block が使えず、1024 から上げたので速くなった。
+_16GB_FAST = {"H3_REF_LATENT_CACHE": "1", "H3_LORA_FUSE": "2"}
 
 # (名前, 総 VRAM の下限 GB(10 進), 既定値一式)。上から順に最初に当てはまった級を使う。
 TIERS = (
@@ -98,7 +104,7 @@ TIERS = (
     ("80gb", 70.0, {"H3_TRANSFORMER_QUANT": "int8"}),
     ("48gb", 40.0, {"H3_LOWVRAM": "1", "H3_TE_PRUNE": "1", "H3_VIDEO_VAE_FP16": "1"}),
     ("32gb", 20.0, {"H3_LOWVRAM": "group", "H3_TE_PRUNE": "1", **_TURBO}),
-    ("16gb", 11.0, dict(_16GB)),
+    ("16gb", 11.0, {**_16GB, **_16GB_FAST}),
     ("8gb", 0.0, {**_16GB, "H3_TE_STREAM": "1", "H3_TE_DIET": "1"}),
 )
 

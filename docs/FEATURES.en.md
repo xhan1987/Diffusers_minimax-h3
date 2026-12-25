@@ -206,7 +206,7 @@ only set these if you want to change them permanently):
 | `H3_ALLOW_WEIGHT_DOWNLOAD` | `0` | When the bf16 transformer / transformer_ref weights (~66GB each) are not cached, download them from HF only if `1` (default: no download, fail with a hint) |
 | `H3_PIKA_RENOISE` | `0` | Renoise sampler for the Pika H3 Flex turbo LoRA (experimental) |
 | `H3_BLOCK_COMPILE` | `0` | `1` torch.compiles the 50 transformer_ref blocks after the turbo LoRA is applied (attention itself is a graph break). About -13% per step at 1024×768 on an RTX PRO 6000; +5-14s on the first call only |
-| `H3_LORA_FUSE` | `0` | Cuts element-wise work in the turbo LoRA wrapper: `1` skips the multiply when scale is 1.0 (bit-identical) / `2` also fuses the add into the GEMM. No extra gain on top of `H3_BLOCK_COMPILE`. The `lite` tier defaults to `2` (2026-12-19) |
+| `H3_LORA_FUSE` | `0` | Cuts element-wise work in the turbo LoRA wrapper: `1` skips the multiply when scale is 1.0 (bit-identical) / `2` also fuses the add into the GEMM. No extra gain on top of `H3_BLOCK_COMPILE`. The `lite` tier (2026-12-19) and the `16gb` tier (2026-12-25) default to `2` |
 | `H3_VIDEO_VAE_FP16` | `0` | fp16-ify the video VAE (reduces decode peak; required at 16GB and below) |
 | `H3_LLM_URL` | `http://127.0.0.1:64660` | Local LLM used for prompt enhancement (optional feature) |
 | `H3_LLM_API_KEY` | none | API key for the LLM server (sent as `Authorization: Bearer`). If unset, read from the same-named line in the git-ignored `config.local.env` at the repo root |
@@ -671,6 +671,20 @@ streaming source is not pinned either (the fp16 copy is used as is). The int8 we
     The estimate of 0.2 GiB per extra tile matches the real PC (5 resident + one at a time 5861 MiB, 0 resident + batches of 4
     5871 MiB). The sample frames show the same picture as one at a time.
   - `H3_VAE_TILE_BATCH=0` restores the previous behaviour.
+- 2026-12-25: **the `16gb` tier (cards with 11-20GB in total) now defaults to `H3_REF_LATENT_CACHE=1` and `H3_LORA_FUSE=2`**, both already
+  defaults of the lite tier. Lite's `H3_FF_CHUNK=4096` is not added: this tier's lean block (8192 tokens) already covers the feed-forward split,
+  while lite gained from it because it went up from 1024.
+  - Measured (RTX PRO 5000 capped with `H3_VRAM_LIMIT_GB`, Linux, ref2va 768x448, 5 s, second scene with the same reference image, one run each):
+    16GB-equivalent (reference short edge 2048) 70.1 -> 61.4 s, 12GB-equivalent (short edge 768) 43.7 -> 41.6 s. The reference VAE window went
+    10.5 -> 2.5 s / 3.3 -> 2.1 s and denoising 37.4 -> 36.2 s / 18.7 -> 17.7 s. The first scene after start-up is practically unchanged
+    (83.2 -> 83.1 s on the 16GB-equivalent). The smaller the short edge, the smaller the gain from the cache.
+  - Output: with the cache alone (`H3_LORA_FUSE=0`) the mp4 sha256 equals the previous one for both scenes. The fuse changes rounding, so
+    the same seed gives a video that differs in details (in the sample frames the person, framing and quality are equivalent, but for example a
+    chair appears in the background).
+  - VRAM: the PyTorch peak is unchanged (7.26 -> 7.25GB on the 16GB-equivalent). One large clip each also completed (1344x1184, 5 s at 16GB;
+    1024x960, 5 s at 12GB).
+  - Not measured on real 12/16GB cards or on Windows. `H3_REF_LATENT_CACHE=0` / `H3_LORA_FUSE=0` restore the old behaviour without turning off
+    the automatic tier choice.
 - 2026-12-16: **lighter per-scene preparation** (`H3_TOKENIZER_REUSE`, default 1; the lite tier now defaults to
   `H3_REF_LATENT_CACHE=1`). It started from the same real PC (RTX 4060 Laptop 8GB / 16GB RAM, Windows, lite, GPU at about 35 W).
   Of the 202.9 s of a following ref2va 768x448 5 s scene, 135.3 s of denoise and 43.0 s of decode are GPU compute. Split by log

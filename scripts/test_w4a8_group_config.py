@@ -35,7 +35,7 @@ assert r.H3_FF_CHUNK == 2048, "明示した H3_FF_CHUNK が上書きされた"
         self.run_case("""
 from core import profile
 assert profile.NAMED_TIERS["lite"]()["H3_REF_LATENT_CACHE"] == "1"
-assert all("H3_REF_LATENT_CACHE" not in env for _, _, env in profile.TIERS)
+assert {n for n, _, env in profile.TIERS if "H3_REF_LATENT_CACHE" in env} == {"16gb"}
 assert "H3_REF_LATENT_CACHE" not in profile.NAMED_TIERS["w4a8"]()
 from core import runner as r
 assert r.H3_REF_LATENT_CACHE is True, "lite の級の使い回しが runner に入っていない"
@@ -50,12 +50,50 @@ assert r.H3_REF_LATENT_CACHE is True, "lite の級の使い回しが runner に�
 from core import profile
 env = profile.NAMED_TIERS["lite"]()
 assert env["H3_FF_CHUNK"] == "4096" and env["H3_LORA_FUSE"] == "2"
-assert all("H3_LORA_FUSE" not in e for _, _, e in profile.TIERS) and "H3_LORA_FUSE" not in profile.NAMED_TIERS["w4a8"]()
+assert {n for n, _, e in profile.TIERS if "H3_LORA_FUSE" in e} == {"16gb"} and "H3_LORA_FUSE" not in profile.NAMED_TIERS["w4a8"]()
 from core import runner as r
 assert r.H3_FF_CHUNK == 4096 and r.H3_LORA_FUSE == 2, "lite の級の既定が runner に入っていない"
 """, H3_PROFILE="lite")
         self.run_case("from core import runner as r; assert r.H3_LORA_FUSE == 0, '明示した 0 が上書きされた'",
                       H3_PROFILE="lite", H3_LORA_FUSE="0")
+
+    # 総 VRAM で決まる級は CUDA が見えないと入らないので、級を選ぶ間だけ GPU があるように見せる(runner は CUDA なしで読む)
+    FAKE_GPU = """
+import types, torch
+real = torch.cuda.is_available, torch.cuda.get_device_properties, torch.cuda.get_device_capability
+torch.cuda.is_available = lambda: True
+torch.cuda.get_device_properties = lambda i=0: types.SimpleNamespace(total_memory=TOTAL)
+torch.cuda.get_device_capability = lambda i=0: (12, 0)
+from core import profile
+info = profile.apply()
+torch.cuda.is_available, torch.cuda.get_device_properties, torch.cuda.get_device_capability = real
+from core import runner as r
+"""
+
+    def test_16gb_tier_reuses_the_reference_and_fuses_lora(self):
+        """2026-12-25: 16gb 級(12〜16GB のカード)は参照画像のエンコードの使い回し + LoRA の融合が既定。FF 分割と lean block は
+        今までどおり 8192(lite の 4096 は入れない)。"""
+        self.run_case(self.FAKE_GPU.replace("TOTAL", "12.9e9") + """
+assert info["mode"] == "auto" and info["tier"] == "16gb", info
+assert r.H3_REF_LATENT_CACHE is True and r.H3_LORA_FUSE == 2, "16gb 級の既定が runner に入っていない"
+assert r.H3_FF_CHUNK == 8192 and r.H3_LEAN_BLOCK == 8192, "FF 分割 / lean block の既定が変わっている"
+""", H3_PROFILE="auto", H3_ATTN_BACKEND="default")
+
+    def test_16gb_tier_keeps_explicit_values(self):
+        """どちらも級を手動扱いにする変数ではないので、0 を書いても級の選択は自動のまま、その値だけが勝つ。"""
+        self.run_case(self.FAKE_GPU.replace("TOTAL", "17.1e9") + """
+assert info["mode"] == "auto" and info["tier"] == "16gb", info
+assert r.H3_REF_LATENT_CACHE is False and r.H3_LORA_FUSE == 0, "明示した 0 が上書きされた"
+""", H3_PROFILE="auto", H3_ATTN_BACKEND="default", H3_REF_LATENT_CACHE="0", H3_LORA_FUSE="0")
+
+    def test_other_size_tiers_are_unchanged(self):
+        self.run_case("""
+from core import profile
+fast = {"H3_REF_LATENT_CACHE", "H3_LORA_FUSE"}
+assert {n for n, _, e in profile.TIERS if fast & set(e)} == {"16gb"}
+assert "H3_FF_CHUNK" not in dict((n, e) for n, _, e in profile.TIERS)["16gb"]
+assert [profile.tier_env(gb, 128.0)[0] for gb in (8.6, 12.9, 17.2, 25.8)] == ["8gb", "16gb", "16gb", "32gb"]
+""")
 
     def test_default_keeps_experiment_disabled(self):
         self.run_case("from core import runner as r; assert not r.H3_W4A8_GROUP_EXPERIMENT")
