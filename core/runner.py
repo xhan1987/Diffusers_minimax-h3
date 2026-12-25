@@ -843,6 +843,13 @@ H3_VIDEO_VAE_FP16 = os.environ.get("H3_VIDEO_VAE_FP16", "0").strip() == "1"
 # AutoencoderKLMiniMaxH3 の _keep_in_fp32_modules を読む間だけ外す)、file モードのデコーダはそのシャードから直接流す
 # (vae_decoder_fp16 のキャッシュも要らない)。空(既定)なら公式リポジトリの vae(fp32)。audio_vae は対象外(fp32 のまま)。
 H3_VIDEO_VAE_DIR = os.environ.get("H3_VIDEO_VAE_DIR", "").strip()
+# 映像 VAE のデコーダを int8 で計算する(2026-12-25、core/vaeint8.py)。"1" で有効、既定は "0"(16gb / 8gb / lite の級が "1" を入れる)。
+# comfy-kitchen の ConvRot int8 の行列積を使い、1 タイルが 82 -> 39ms(RTX PRO 5000)、デコーダの重みが 4.51 -> 2.26GiB。
+# 圧縮前の出力の差は約 60dB。H3_VIDEO_VAE_FP16=1 のときだけ効く。使えない環境(comfy-kitchen が無い・diffusers の版が違う・
+# 試し計算が合わない・空きディスクが足りないなど)では、理由をログに出して今までの fp16 で動く。エンコーダは変えない。
+H3_VAE_INT8 = os.environ.get("H3_VAE_INT8", "0").strip() == "1"
+# デコーダのブロック(36 個)の重みの合計(fp16、GiB)。int8 にしたときの大きさは runner の `_vae_decoder_gib` が持つ
+VAE_DECODER_FP16_GIB = 4.5
 
 # "fbc" (default; A/B verified 2026-08-04: threshold 0.05 gives -25% denoise time with
 # near-identical output -- PSNR 31.8-34.3dB vs no-cache, audio corr 0.979, no visible drift.
@@ -4785,6 +4792,8 @@ class MiniMaxH3Runner:
         # ref2va 回帰(画像参照のみ)を全てすり抜けていた。リクエストの `attn=` 上書きも
         # transformer 系にしか効かず回避できない、という点も含めて記録しておく。
         self._pipe.audio_vae.set_attention_backend("native")
+        self._vae_decoder_gib = VAE_DECODER_FP16_GIB
+        self._vae_int8_state = {"active": False, "reason": ""}
         if H3_VIDEO_VAE_FP16:
             # `dtype=torch.float16` on the load_components call above would be a no-op
             # for this VAE (see H3_VIDEO_VAE_FP16's module comment) -- has to be a
@@ -4795,12 +4804,17 @@ class MiniMaxH3Runner:
                 from core import vaecache
 
                 block_dtype = next(self._pipe.vae.decoder.transformer_blocks[0].parameters()).dtype
-                if vae_fp16_source and block_dtype == torch.float16:
-                    # 原本が fp16 のシャード: 写し(vae_decoder_fp16)を作らず、そのシャードから直接流す
-                    self._vae_cache_files = vaecache.shard_files(vae_dir)
+                int8_file = self._vae_apply_int8(to_file=True)
+                if int8_file is not None:
+                    # int8 の写しから流す(fp16 の写しは作らない。ブロックは _vae_apply_int8 がプレースホルダに替えている)
+                    self._vae_cache_files, freed = [int8_file], self._vae_decoder_gib
                 else:
-                    self._vae_cache_files = [vaecache.ensure_cache(self._pipe.vae, H3_TRANSFORMER_PREQUANT_DIR / "vae_decoder_fp16")]
-                freed = vaecache.detach_blocks(self._pipe.vae)
+                    if vae_fp16_source and block_dtype == torch.float16:
+                        # 原本が fp16 のシャード: 写し(vae_decoder_fp16)を作らず、そのシャードから直接流す
+                        self._vae_cache_files = vaecache.shard_files(vae_dir)
+                    else:
+                        self._vae_cache_files = [vaecache.ensure_cache(self._pipe.vae, H3_TRANSFORMER_PREQUANT_DIR / "vae_decoder_fp16")]
+                    freed = vaecache.detach_blocks(self._pipe.vae)
                 vaecache.cast_except_blocks(self._pipe.vae, torch.float16)
                 logger.info("video vae cast to float16 except the decoder blocks (%.2f GiB left in the files, "
                             "streamed from %s) in %.2fs", freed, [p.name for p in self._vae_cache_files], time.time() - t_cast)
@@ -4816,6 +4830,7 @@ class MiniMaxH3Runner:
                 self._pipe.vae = self._pipe.vae.to(torch.float16)
                 logger.info("video vae cast to float16 in %.2fs (H3_VIDEO_VAE_FP16=1)",
                             time.time() - t_cast)
+                self._vae_apply_int8(to_file=False)
             # デコードは上流ステップ自身が fp16 autocast を張る (decoders.py) が、
             # **エンコード**側 (encoders.py の encode_vae_condition -- ref2va の参照と
             # fl2va のキーフレーム条件付けが使う) は autocast なしで、内部で明示的に
@@ -4898,6 +4913,36 @@ class MiniMaxH3Runner:
             self._pipe.image_processor = VaeImageProcessor(vae_scale_factor=16)
         # H3_DECODE_DEVICE: 別 GPU 上の decode 専用コピーをここで一緒に作る (フラグ OFF なら no-op)。
         self._ensure_decode_vaes()
+
+    def _vae_apply_int8(self, *, to_file: bool) -> Path | None:
+        """H3_VAE_INT8=1 なら映像 VAE のデコーダを int8 に替える(core/vaeint8.py)。
+
+        to_file=True(ファイルから流す構成)は、int8 の写し `vae_decoder_int8/`(約 2.3GiB)を用意してブロックをプレースホルダに替え、
+        そのパスを返す。to_file=False は RAM の中で替えて None を返す。替えられないときは理由を記録して None を返し、VAE には
+        触らない(呼び出し側は今までの fp16 で続ける)。"""
+        if not H3_VAE_INT8:
+            return None
+        from core import vaeint8
+
+        vae = self._pipe.vae
+        reason, path = vaeint8.unsupported_reason(vae, DEVICE), None
+        if not reason and to_file:
+            try:
+                path = vaeint8.ensure_cache(vae, H3_TRANSFORMER_PREQUANT_DIR / "vae_decoder_int8", DEVICE)
+            except Exception as e:  # noqa: BLE001  写しを作れなくても、fp16 で生成は続けられる
+                logger.exception("vae decoder int8 cache could not be prepared")
+                reason = f"int8 の写しを用意できません({type(e).__name__}: {e})"[:300]
+        if reason:
+            self._vae_int8_state = {"active": False, "reason": reason}
+            logger.warning("H3_VAE_INT8=1 ですが、映像 VAE のデコーダは fp16 のまま使います: %s", reason)
+            return None
+        if path is not None:
+            vaeint8.install_placeholders(vae)
+            self._vae_decoder_gib = path.stat().st_size / 2**30
+        else:
+            self._vae_decoder_gib = vaeint8.convert(vae, DEVICE)
+        self._vae_int8_state = {"active": True, "reason": ""}
+        return path
 
     # H3_VAE_SPLIT 用: VAE の子モジュールを encode 側 / decode 側に分ける。video VAE は
     # decoder が 4.5GiB (fp16)、encoder は 0.34GiB しかない (safetensors ヘッダの実測)。
@@ -5031,10 +5076,13 @@ class MiniMaxH3Runner:
         decided = getattr(self, "_vae_stream_decided", None)
         if decided is None:
             free_gb = torch.cuda.mem_get_info(DEVICE)[0] / 1e9
-            decided = free_gb < H3_GROUP_STREAM_VAE_FREE_GB
+            # 閾値は fp16 のデコーダ(4.5GiB)を載せる前提の値。int8 なら、小さくなったぶん下げる(載せたあとに残る量は同じ)
+            decoder_gib = getattr(self, "_vae_decoder_gib", VAE_DECODER_FP16_GIB)
+            threshold = H3_GROUP_STREAM_VAE_FREE_GB - (VAE_DECODER_FP16_GIB - decoder_gib) * 2**30 / 1e9
+            decided = free_gb < threshold
             self._vae_stream_decided = decided
-            logger.info("vae decoder streaming: %s (free VRAM %.1fGB %s %.0fGB, H3_GROUP_STREAM_VAE=auto)",
-                        "on" if decided else "off", free_gb, "<" if decided else ">=", H3_GROUP_STREAM_VAE_FREE_GB)
+            logger.info("vae decoder streaming: %s (free VRAM %.1fGB %s %.1fGB, H3_GROUP_STREAM_VAE=auto)",
+                        "on" if decided else "off", free_gb, "<" if decided else ">=", threshold)
         return decided
 
     def _defrag_gpu_pool(self) -> None:
@@ -5098,7 +5146,7 @@ class MiniMaxH3Runner:
 
     def _vae_ensure_file_streamer(self, z) -> None:
         """file モードのデコード入口(vae.decode)で、デコーダブロックの置き場所を決める。空き RAM が
-        「重み 4.5GiB + 余裕 2GiB + 出力フレーム(fp32 と変換用の写しで 2 倍)」以上ならキャッシュからピン留めに読んで
+        「重み(fp16 で 4.5GiB、int8 で 2.3GiB)+ 余裕 2GiB + 出力フレーム(fp32 と変換用の写しで 2 倍)」以上ならキャッシュからピン留めに読んで
         デコードの間だけ持つ(pinned と同じ速さ)。足りなければタイルごとにファイルから流す(遅いが RAM を使わない)。"""
         if getattr(self, "_vae_streamer", None) is not None or not self._vae_file_mode():
             return
@@ -5129,7 +5177,8 @@ class MiniMaxH3Runner:
             out_gib = frames * int(z.shape[-2]) * 16 * int(z.shape[-1]) * 16 * 3 * 4 / 2**30
         except Exception:  # noqa: BLE001
             out_gib = 2.0
-        need = 4.5 + 2.0 + 2 * out_gib
+        decoder_gib = getattr(self, "_vae_decoder_gib", VAE_DECODER_FP16_GIB)
+        need = decoder_gib + 2.0 + 2 * out_gib
         budget = filestream.host_cache_budget_gb()
         # タイルをまとめる個数(H3_VAE_TILE_BATCH)。常駐ブロックを決める下の経路で、空き VRAM から一緒に決める
         tiles = vae_tiles_per_clip(vae, z.shape)
@@ -5157,7 +5206,7 @@ class MiniMaxH3Runner:
             # 全部は入らないカードでは、入るぶんのブロックだけ置き切って残りを流す(SplitDecoder)。置いた分だけ毎パスの
             # 転送が減る(768²・5 秒は約 150 パス × 4.5GB なので、半分置ければ転送も半分)。
             blocks = list(vae.decoder.transformer_blocks)
-            per_block = 4.5 / max(len(blocks), 1)
+            per_block = decoder_gib / max(len(blocks), 1)
             act_gib = 0.5      # デコード 1 タイルの活性(実測: 常駐 4.5 + 活性・出力 1.34GiB、出力 1.0 込み)
             resident_budget = free_gib - act_gib - out_gib - H3_VAE_DECODER_RESIDENT_MARGIN_GB
             if H3_VAE_DECODER_RESIDENT == "1":
@@ -5205,7 +5254,7 @@ class MiniMaxH3Runner:
                 vae.decoder.transformer_blocks, DEVICE, window=2, root=vae.decoder, pin=True,
                 source_files=self._vae_cache_files, names_root=vae)
             self._vae_streamer_transient = True
-            logger.info("vae.decoder: pinned from the fp16 cache for this decode (budget %.1f GiB >= %.1f needed, "
+            logger.info("vae.decoder: pinned from the file for this decode (budget %.1f GiB >= %.1f needed, "
                         "output ~%.1f GiB) %s", budget, need, out_gib, self._vae_streamer.describe())
         else:
             self._vae_streamer = filestream.FileBlockStreamer(
@@ -5681,7 +5730,9 @@ class MiniMaxH3Runner:
 
                 # この後ホスト RAM に乗る見込みのもの(ページキャッシュの予算から先に引く): TE の層のピン留め、
                 # 流す VAE デコーダのピン留め、token_refiner(file で流すがキャッシュに残したい)、その他
-                reserve = 1.5 + (1.9 if H3_TE_STREAM else 0.0) + (4.5 if H3_GROUP_STREAM_VAE != "0" else 0.0)
+                reserve = 1.5 + (1.9 if H3_TE_STREAM else 0.0)
+                if H3_GROUP_STREAM_VAE != "0":
+                    reserve += getattr(self, "_vae_decoder_gib", VAE_DECODER_FP16_GIB)
                 reserve += 1.5 if "token_refiner" in skip else 0.0
                 streamers[name] = filestream.FileBlockStreamer(
                     units, DEVICE, root=module, names_root=module, files=files, label=name,
@@ -8197,6 +8248,8 @@ class MiniMaxH3Runner:
                 else None
             ),
             "video_vae_fp16": H3_VIDEO_VAE_FP16,
+            # デコーダの int8(H3_VAE_INT8)。active は VAE を読み込んだあとに決まる。使えずに fp16 で動いているときは reason に理由
+            "vae_int8": {"setting": H3_VAE_INT8, "active": False, "reason": "", **(getattr(self, "_vae_int8_state", None) or {})},
             "transformer_quant": H3_TRANSFORMER_QUANT,
             # ref2va の transformer_ref を AdaLN-pruned で読むか、その量子化方式
             # (H3_PRUNED_QUANT、core/pruned.py)。実行中の構成を logs と突合するため。

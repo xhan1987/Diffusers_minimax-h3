@@ -671,6 +671,45 @@ streaming source is not pinned either (the fp16 copy is used as is). The int8 we
     The estimate of 0.2 GiB per extra tile matches the real PC (5 resident + one at a time 5861 MiB, 0 resident + batches of 4
     5871 MiB). The sample frames show the same picture as one at a time.
   - `H3_VAE_TILE_BATCH=0` restores the previous behaviour.
+- 2026-12-25: **the video VAE decoder computes in int8** (`H3_VAE_INT8`, `core/vaeint8.py`; default 1 in the 16gb / 8gb / lite tiers, 0 elsewhere).
+  - Why: the decoder (a 36-layer ViT, about 2.4B parameters) runs one 256px tile at a time (196 times for 1344x768, 5 s). About 70% of the 82 ms
+    per tile was fp16 matrix multiplication, capped by the power limit on an RTX PRO 5000. Batching tiles saves less than 10%.
+  - How: each block becomes four int8 matrix multiplications from comfy-kitchen (the library lite already uses for W4A8), with the norm, SwiGLU
+    and residual fused into the same kernels. Weights are reordered before quantization (q/k/v stacked, the SwiGLU halves swapped, q/k head
+    channels rearranged for the rotary form). The math mirrors diffusers f37ab93, so a different source disables it (the venv's diffusers is never
+    modified). A small trial computation at load time must use the dedicated kernels and match. File-streaming setups stream from an int8 copy;
+    the others convert on the GPU (about 1.6 s, no file). Resident block count, pinning and the stream-or-not decision use the smaller size.
+  - Measured (RTX PRO 5000 capped with `H3_VRAM_LIMIT_GB`, Linux, ref2va, 5 s, second and later scenes with the same reference image, one run
+    each, fp16 -> int8):
+
+    | Setup | Size | Decode | Whole scene | PyTorch peak |
+    |---|---|---|---|---|
+    | lite, 16GB-equivalent | 768x448 | 7.7 -> 4.4 s | 31.6 -> 27.6 s | 7.1 -> 4.7GB |
+    | lite, 16GB-equivalent | 1344x768 | 20.6 -> 10.9 s | 81.3 -> 70.4 s | 8.3 -> 7.3GB |
+    | lite, 8GB-equivalent | 768x448 | 7.1 -> 4.6 s | 31.1 -> 28.5 s | 5.5 -> 4.7GB |
+    | lite, about 4GiB free as on a real 8GB Windows PC (emulated) | 768x448 | 11.5 -> 6.1 s | 36.8 -> 31.2 s | 3.8 -> 3.8GB |
+    | 16gb, 16GB-equivalent | 768x448 | 5.3 -> 2.7 s | 50.4 -> 45.6 s | 7.2 -> 5.7GB |
+    | 16gb, 16GB-equivalent | 1344x768 | 18.1 -> 9.1 s | 112.2 -> 99.3 s | 8.4 -> 6.0GB |
+
+  - Picture: 59.5 to 60.3 dB against fp16 before compression, 8-bit (two live-action clips, one anime clip; under 0.001% of values differ by more
+    than 2 levels, no added flicker). The resulting mp4s are 44 to 45 dB apart. With `H3_VAE_INT8=0` the mp4 sha256 equals the one from before the
+    change (two lite scenes).
+  - Real cards (Windows, 2026-12-25, 5 s clips, fp16 -> int8; "next scene" is the second scene with the same reference image; the int8 next scene
+    was run twice, everything else once):
+
+    | PC | Tier | Generation | Decode | Total | PyTorch peak |
+    |---|---|---|---|---|---|
+    | RTX 4060 Laptop 8GB (16GB RAM) | lite | ref2va 768x448, next scene | 40.1 -> 21.2 / 20.7 s | 125.1 -> 106.1 / 105.1 s | 3.0 -> 3.2GB |
+    | RTX 4060 Laptop 8GB (16GB RAM) | lite | t2va 768x768 | 81.5 -> 46.7 s | 214.8 -> 179.8 s | 4.4 -> 4.6GB |
+    | RTX 3060 12GB (32GB RAM) | 16gb | ref2va 768x448, next scene | 34.6 -> 17.5 / 17.4 s | 189.6 -> 172.0 / 171.6 s | 7.2 -> 4.8GB |
+    | RTX 3060 12GB (32GB RAM) | 16gb | t2va 768x768 | 65.3 -> 35.2 s | 324.3 -> 293.2 s | 7.1 -> 5.2GB |
+    | RTX 4060 Ti 16GB (32GB RAM) | 16gb | ref2va 768x448, next scene | 20.3 -> 12.2 / 12.4 s | 102.2 -> 94.1 / 94.3 s | 7.2 -> 5.6GB |
+    | RTX 4060 Ti 16GB (32GB RAM) | 16gb | t2va 768x768 | 39.5 -> 24.1 s | 151.1 -> 134.1 s | 7.1 -> 5.6GB |
+
+    On all three, runs 1 and 3 (same prompt and seed) have the same mp4 sha256. Writing the int8 copy took 8 / 35 / 15 s, once. The first decode
+    after an engine start is 6 to 8 s longer than the next ones.
+  - Not measured on the RTX 20 series or with clips longer than 5 s.
+  - `vae_decoder_fp16` (about 4.6 GiB) is no longer used once int8 is active and may be deleted (setting `H3_VAE_INT8=0` rebuilds it).
 - 2026-12-25: **the `16gb` tier (cards with 11-20GB in total) now defaults to `H3_REF_LATENT_CACHE=1` and `H3_LORA_FUSE=2`**, both already
   defaults of the lite tier. Lite's `H3_FF_CHUNK=4096` is not added: this tier's lean block (8192 tokens) already covers the feed-forward split,
   while lite gained from it because it went up from 1024.
@@ -683,7 +722,7 @@ streaming source is not pinned either (the fp16 copy is used as is). The int8 we
     chair appears in the background).
   - VRAM: the PyTorch peak is unchanged (7.26 -> 7.25GB on the 16GB-equivalent). One large clip each also completed (1344x1184, 5 s at 16GB;
     1024x960, 5 s at 12GB).
-  - Not measured on real 12/16GB cards or on Windows. `H3_REF_LATENT_CACHE=0` / `H3_LORA_FUSE=0` restore the old behaviour without turning off
+  - Confirmed to run with these defaults on a real RTX 3060 12GB and RTX 4060 Ti 16GB (Windows); no before/after speed comparison there. `H3_REF_LATENT_CACHE=0` / `H3_LORA_FUSE=0` restore the old behaviour without turning off
     the automatic tier choice.
 - 2026-12-16: **lighter per-scene preparation** (`H3_TOKENIZER_REUSE`, default 1; the lite tier now defaults to
   `H3_REF_LATENT_CACHE=1`). It started from the same real PC (RTX 4060 Laptop 8GB / 16GB RAM, Windows, lite, GPU at about 35 W).
